@@ -31,8 +31,12 @@ export async function verifyToken(
       role: String(payload.role || "Customer"),
     };
     next();
-  } catch {
-    return res.status(401).json({ message: "Invalid or expired access token" });
+  } catch (error) {
+  console.error("JWT Verification Error:", error);
+
+  return res.status(401).json({
+    message: "Invalid or expired access token",
+  });
   }
 }
 function allow(...roles: string[]) {
