@@ -20,6 +20,9 @@ const stripe = config.stripeSecret
 // ==========================================
 
 r.post("/checkout", verifyToken, verifyRenter, async (req, res) => {
+  let bookingId: ObjectId | null = null;
+  let stripeSessionId: string | null = null;
+
   try {
     if (!stripe) {
       return res.status(503).json({
@@ -37,35 +40,77 @@ r.post("/checkout", verifyToken, verifyRenter, async (req, res) => {
       notes,
     } = req.body;
 
-    if (!equipmentId || !ObjectId.isValid(equipmentId)) {
+    // Validate equipment ID
+    if (
+      typeof equipmentId !== "string" ||
+      !ObjectId.isValid(equipmentId)
+    ) {
       return res.status(400).json({
         message: "Invalid equipment ID",
       });
     }
 
-    if (!startDate || !endDate || !phone || !address) {
+    // Validate required fields
+    if (
+      typeof startDate !== "string" ||
+      typeof endDate !== "string" ||
+      typeof phone !== "string" ||
+      typeof address !== "string"
+    ) {
       return res.status(400).json({
         message: "Please complete all required fields",
       });
     }
 
+    const cleanPhone = phone.trim();
+    const cleanAddress = address.trim();
+    const cleanNotes =
+      typeof notes === "string" ? notes.trim() : "";
+
+    if (
+      cleanPhone.length < 7 ||
+      cleanPhone.length > 20 ||
+      cleanAddress.length < 5 ||
+      cleanAddress.length > 500 ||
+      cleanNotes.length > 1000
+    ) {
+      return res.status(400).json({
+        message: "Invalid phone, address or notes",
+      });
+    }
+
+    // Validate dates
     const start = new Date(startDate);
     const end = new Date(endDate);
-    const qty = Number(quantity);
+
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
 
     if (
       !Number.isFinite(start.getTime()) ||
       !Number.isFinite(end.getTime()) ||
-      end <= start ||
-      !Number.isInteger(qty) ||
-      qty < 1
+      start < today ||
+      end <= start
     ) {
       return res.status(400).json({
-        message: "Invalid dates or quantity",
+        message: "Please select valid rental dates",
       });
     }
 
-    // Find equipment
+    // Validate quantity
+    const qty = Number(quantity);
+
+    if (
+      !Number.isInteger(qty) ||
+      qty < 1 ||
+      qty > 100
+    ) {
+      return res.status(400).json({
+        message: "Invalid rental quantity",
+      });
+    }
+
+    // Find approved equipment
     const item = await db()
       .collection("equipment")
       .findOne({
@@ -74,30 +119,64 @@ r.post("/checkout", verifyToken, verifyRenter, async (req, res) => {
         availability: true,
       });
 
-    if (!item || qty > Number(item.quantity)) {
+    if (!item) {
+      return res.status(404).json({
+        message: "Equipment not found or unavailable",
+      });
+    }
+
+    // Prevent owner from renting own equipment
+    if (String(item.ownerId) === req.user!.id) {
+      return res.status(403).json({
+        message: "You cannot rent your own equipment",
+      });
+    }
+
+    // Check available quantity
+    const availableQuantity = Number(item.quantity);
+
+    if (
+      !Number.isInteger(availableQuantity) ||
+      availableQuantity < 1 ||
+      qty > availableQuantity
+    ) {
       return res.status(409).json({
         message: "Equipment unavailable in requested quantity",
       });
     }
 
-    // Calculate rental price
+    // Calculate rental duration
+    const millisecondsPerDay = 24 * 60 * 60 * 1000;
+
     const days = Math.max(
       1,
-      Math.ceil((end.getTime() - start.getTime()) / 86400000)
+      Math.ceil(
+        (end.getTime() - start.getTime()) /
+          millisecondsPerDay
+      )
     );
 
-    const units =
-      item.rentalType === "Weekly"
-        ? Math.ceil(days / 7)
-        : item.rentalType === "Monthly"
-          ? Math.ceil(days / 30)
-          : days;
+    let units = days;
 
-    const total = Number(item.price) * units * qty;
+    if (item.rentalType === "Weekly") {
+      units = Math.ceil(days / 7);
+    } else if (item.rentalType === "Monthly") {
+      units = Math.ceil(days / 30);
+    }
 
-    if (!Number.isFinite(total) || total <= 0) {
+    // Calculate total price
+    const price = Number(item.price);
+    const total = price * units * qty;
+
+    if (
+      !Number.isFinite(price) ||
+      price <= 0 ||
+      !Number.isFinite(total) ||
+      total <= 0 ||
+      total > 99999999
+    ) {
       return res.status(400).json({
-        message: "Invalid amount",
+        message: "Invalid rental amount",
       });
     }
 
@@ -107,16 +186,22 @@ r.post("/checkout", verifyToken, verifyRenter, async (req, res) => {
       customerId: req.user!.id,
       ownerId: item.ownerId,
       equipmentName: item.name,
+
       startDate: start,
       endDate: end,
+
       quantity: qty,
-      phone,
-      address,
-      notes: notes || "",
+
+      phone: cleanPhone,
+      address: cleanAddress,
+      notes: cleanNotes,
+
       totalAmount: total,
       currency: "usd",
+
       paymentStatus: "Pending",
       bookingStatus: "Pending Payment",
+
       createdAt: new Date(),
     };
 
@@ -124,16 +209,20 @@ r.post("/checkout", verifyToken, verifyRenter, async (req, res) => {
       .collection("bookings")
       .insertOne(booking);
 
-    // Stripe Checkout Session
+    bookingId = inserted.insertedId;
+
+    // Create Stripe Checkout Session
     const session = await stripe.checkout.sessions.create({
       mode: "payment",
 
       line_items: [
         {
           quantity: 1,
+
           price_data: {
             currency: "usd",
             unit_amount: Math.round(total * 100),
+
             product_data: {
               name: `GearLoop rental: ${item.name}`,
             },
@@ -145,15 +234,26 @@ r.post("/checkout", verifyToken, verifyRenter, async (req, res) => {
         bookingId: inserted.insertedId.toString(),
       },
 
-      success_url: `${config.clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      success_url:
+        `${config.clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
 
-      cancel_url: `${config.clientUrl}/payment/cancel?booking_id=${inserted.insertedId}`,
+      cancel_url:
+        `${config.clientUrl}/payment/cancel?booking_id=${inserted.insertedId}`,
     });
 
+    stripeSessionId = session.id;
+
+    if (!session.url) {
+      throw new Error("Stripe checkout URL was not generated");
+    }
+
+    // Save Stripe session ID
     await db()
       .collection("bookings")
       .updateOne(
-        { _id: inserted.insertedId },
+        {
+          _id: inserted.insertedId,
+        },
         {
           $set: {
             stripeSessionId: session.id,
@@ -164,8 +264,40 @@ r.post("/checkout", verifyToken, verifyRenter, async (req, res) => {
     return res.json({
       url: session.url,
     });
+
   } catch (error) {
     console.error("Checkout error:", error);
+
+    // Expire incomplete Stripe session
+    if (stripeSessionId && stripe) {
+      try {
+        await stripe.checkout.sessions.expire(
+          stripeSessionId
+        );
+      } catch (expireError) {
+        console.error(
+          "Stripe session expiration error:",
+          expireError
+        );
+      }
+    }
+
+    // Remove incomplete pending booking
+    if (bookingId) {
+      try {
+        await db()
+          .collection("bookings")
+          .deleteOne({
+            _id: bookingId,
+            paymentStatus: "Pending",
+          });
+      } catch (cleanupError) {
+        console.error(
+          "Booking cleanup error:",
+          cleanupError
+        );
+      }
+    }
 
     return res.status(500).json({
       message: "Could not start checkout",
@@ -192,6 +324,7 @@ r.get("/mine", verifyToken, verifyRenter, async (req, res) => {
     return res.json({
       bookings,
     });
+
   } catch (error) {
     console.error("Customer bookings error:", error);
 
@@ -220,6 +353,7 @@ r.get("/owner", verifyToken, verifyOwner, async (req, res) => {
     return res.json({
       bookings,
     });
+
   } catch (error) {
     console.error("Owner bookings error:", error);
 
@@ -246,6 +380,7 @@ r.get("/all", verifyToken, verifyAdmin, async (_req, res) => {
     return res.json({
       bookings,
     });
+
   } catch (error) {
     console.error("Admin bookings error:", error);
 
@@ -281,9 +416,13 @@ r.patch("/:id/status", verifyToken, async (req, res) => {
       });
     }
 
+    // Check authorization
     if (
       req.user!.role !== "Admin" &&
-      (req.user!.role !== "Owner" || booking.ownerId !== req.user!.id)
+      (
+        req.user!.role !== "Owner" ||
+        String(booking.ownerId) !== req.user!.id
+      )
     ) {
       return res.status(403).json({
         message: "Forbidden",
@@ -302,12 +441,14 @@ r.patch("/:id/status", verifyToken, async (req, res) => {
       });
     }
 
+    // Only paid bookings can be updated
     if (booking.paymentStatus !== "Paid") {
       return res.status(400).json({
         message: "Only paid bookings can be updated",
       });
     }
 
+    // Prevent updating finalized bookings
     if (
       booking.bookingStatus === "Rejected" ||
       booking.bookingStatus === "Completed"
@@ -334,6 +475,7 @@ r.patch("/:id/status", verifyToken, async (req, res) => {
     return res.json({
       message: "Booking updated successfully",
     });
+
   } catch (error) {
     console.error("Booking status update error:", error);
 
